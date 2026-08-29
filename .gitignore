@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.venv/
+benchmark-results*.json
+bench-assets/
