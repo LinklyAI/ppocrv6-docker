@@ -20,6 +20,7 @@ Both are gated by the handler behind OCR_ALLOW_TUNE.
 
 from __future__ import annotations
 
+import gc
 import os
 import queue
 import threading
@@ -100,10 +101,30 @@ def _build_one(cfg: dict):
     )
 
 
+def _release_gpu_memory() -> None:
+    """Return the previous pool's device memory before allocating the next one.
+
+    A sweep rebuilds the pool a dozen times on one warm worker. Without this the
+    old instances linger until Python happens to collect them, and eight medium
+    models per generation is enough device memory that a later rebuild in the
+    sweep would fail for reasons that have nothing to do with the config being
+    measured. Best effort: if paddle ever moves this call, serving must not stop.
+    """
+    gc.collect()
+    try:
+        import paddle
+
+        paddle.device.cuda.empty_cache()
+    except Exception as exc:  # noqa: BLE001 - diagnostics only
+        print(f"empty_cache unavailable: {type(exc).__name__}: {exc}", flush=True)
+
+
 def _rebuild(cfg: dict) -> float:
     """Replace the pool with instances built from cfg. Returns seconds spent."""
     global _pool, _config, _load_seconds
     started = time.perf_counter()
+    _pool = queue.Queue()
+    _release_gpu_memory()
     fresh: "queue.Queue" = queue.Queue()
     for index in range(cfg["pool_size"]):
         fresh.put(_build_one(cfg))
