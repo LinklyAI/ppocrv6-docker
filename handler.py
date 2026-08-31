@@ -16,17 +16,27 @@ Besides the OCR request itself the handler takes two tuning shapes:
 
 from __future__ import annotations
 
-import io
-import os
-import socket
 import time
 
-import runpod
-from PIL import Image
+# Before the heavy imports, so the boot breakdown below is measured from as
+# close to process start as Python allows. A cold start is dominated by things
+# this process cannot see -- image pull, container create -- and the only way to
+# tell how large that invisible part is, is to subtract the part we can time:
+# delayTime minus process_ready_s is everything that happened before Python ran.
+_PROCESS_START = time.time()
 
-import ocr_engine
-from image_input import is_pdf, resolve_payload
-from pdf_input import render_pages
+import io  # noqa: E402
+import os  # noqa: E402
+import socket  # noqa: E402
+
+import runpod  # noqa: E402
+from PIL import Image  # noqa: E402
+
+import ocr_engine  # noqa: E402
+from image_input import is_pdf, resolve_payload  # noqa: E402
+from pdf_input import render_pages  # noqa: E402
+
+_IMPORT_SECONDS = time.time() - _PROCESS_START
 
 CONCURRENCY = max(1, int(os.environ.get("CONCURRENCY", "2")))
 PDF_MAX_EDGE = int(os.environ.get("PDF_MAX_EDGE", "1600"))
@@ -35,9 +45,14 @@ MAX_INPUT_BYTES = int(os.environ.get("MAX_INPUT_BYTES", str(10 * 1024 * 1024)))
 ALLOW_TUNE = os.environ.get("OCR_ALLOW_TUNE", "0") == "1"
 WORKER_ID = os.environ.get("RUNPOD_POD_ID", socket.gethostname())
 
-print("loading PP-OCRv6 models...", flush=True)
+print(f"imports done in {_IMPORT_SECONDS:.1f}s; loading PP-OCRv6 models...", flush=True)
 _BOOT_LOAD_SECONDS = ocr_engine.warm_up()
-print(f"models ready in {_BOOT_LOAD_SECONDS:.1f}s", flush=True)
+_READY_SECONDS = time.time() - _PROCESS_START
+print(
+    f"models ready in {_BOOT_LOAD_SECONDS:.1f}s "
+    f"(process ready {_READY_SECONDS:.1f}s after start)",
+    flush=True,
+)
 
 
 def _meta(started: float, pages: int, truncated: bool, extra: dict) -> dict:
@@ -52,6 +67,13 @@ def _meta(started: float, pages: int, truncated: bool, extra: dict) -> dict:
         "total_ms": round((time.perf_counter() - started) * 1000, 2),
         "model_load_seconds": round(ocr_engine.load_seconds(), 2),
         "boot_load_seconds": round(_BOOT_LOAD_SECONDS, 2),
+        # Boot breakdown. process_ready_s is everything from the first line of
+        # Python to the pool being built; subtracting it from the job's
+        # delayTime leaves image pull plus container create, which is the part
+        # only the platform controls.
+        "import_seconds": round(_IMPORT_SECONDS, 2),
+        "process_ready_seconds": round(_READY_SECONDS, 2),
+        "uptime_seconds": round(time.time() - _PROCESS_START, 2),
         "worker_concurrency": CONCURRENCY,
         "recognition_batch_size": cfg["rec_batch_size"],
         "pool_size": cfg["pool_size"],

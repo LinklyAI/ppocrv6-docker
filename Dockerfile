@@ -63,8 +63,14 @@ RUN pip install --no-cache-dir \
       "pillow==${PILLOW_VERSION}" \
       "pypdfium2==${PYPDFIUM2_VERSION}" \
  && python3 -c "from importlib.metadata import version; expected = {'paddleocr': '${PADDLEOCR_VERSION}', 'runpod': '${RUNPOD_VERSION}', 'pillow': '${PILLOW_VERSION}', 'pypdfium2': '${PYPDFIUM2_VERSION}', 'paddlepaddle-gpu': '${PADDLE_VERSION}'}; actual = {name: version(name) for name in expected}; assert actual == expected, actual" \
- && find /usr/local/lib/python3.10 -name '__pycache__' -type d -prune -exec rm -rf {} + \
  && rm -rf /root/.cache
+
+# Compile the bytecode at build time rather than on every cold worker. paddle
+# and paddlex are thousands of modules; without a warm __pycache__ the first
+# import of a fresh container pays to compile all of them, which lands squarely
+# in the cold start this image exists to shorten. The caches cost image size,
+# which is the other half of the same cold start -- hence the measurement.
+RUN python3 -m compileall -q /usr/local/lib/python3.10/dist-packages > /dev/null 2>&1 || true
 
 # Fetch weights from Baidu BOS rather than the default source, and skip the
 # source reachability probe so a cold worker never phones home.
@@ -118,7 +124,7 @@ ENV OCR_REC_MODEL=PP-OCRv6_small_rec
 ENV OCR_LIMIT_SIDE_LEN=960
 ENV OCR_LIMIT_TYPE=max
 ENV OCR_REC_BATCH_SIZE=16
-ENV OCR_POOL_SIZE=4
+ENV OCR_POOL_SIZE=8
 ENV OCR_INPUT_MAX_EDGE=1600
 ENV OCR_INPUT_MAX_PIXELS=4000000
 ENV OCR_INPUT_MODE=ndarray
@@ -129,6 +135,14 @@ ENV MAX_INPUT_BYTES=10485760
 # Lets a caller rebuild the model pool at runtime. Off unless a tuning run
 # turns it on for the duration of that run.
 ENV OCR_ALLOW_TUNE=0
+
+# Print where the image size actually sits. Cold start is dominated by the pull,
+# and the registry does not expose the pushed size to the API, so the build log
+# is the only place this number can be read back from.
+RUN set -eux; \
+    du -sh /usr/local/lib/python3.10/dist-packages 2>/dev/null || true; \
+    du -sh /usr/local/lib/python3.10/dist-packages/* 2>/dev/null | sort -rh | head -12; \
+    du -sh "${PADDLE_PDX_CACHE_HOME}" /usr/local/cuda* 2>/dev/null || true
 
 COPY ocr_engine.py pdf_input.py image_input.py handler.py /
 
