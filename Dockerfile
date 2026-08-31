@@ -1,21 +1,45 @@
-# PP-OCRv6 medium on RunPod Serverless.
+# PP-OCRv6 on RunPod Serverless.
 #
 # Everything the worker needs at runtime is baked in at build time: the Paddle
-# GPU runtime comes from the official image, and the OCR weights are downloaded
-# during the build. A cold worker therefore only pays for the image pull plus
-# model load, never a 1.2GB pip install.
-FROM paddlepaddle/paddle:3.2.0-gpu-cuda12.6-cudnn9.5
+# GPU runtime and the OCR weights. A cold worker only pays for the image pull
+# plus model load, never a download.
+#
+# The base image is the CUDA runtime, not paddlepaddle/paddle. The official
+# Paddle image is 12.6 GB compressed, and on RunPod Serverless that is not a
+# convenience -- it is the cold start. A worker landing on a node without the
+# image cached pulls the whole thing before it can answer anything, which is
+# most of the 221s measured on the previous build. Installing the same Paddle
+# runtime from its wheel onto nvidia/cuda:12.6.3-cudnn-runtime (2.1 GB) keeps
+# the CUDA and cuDNN majors identical while dropping the build toolchain,
+# training extras and sample data that the image was carrying for nothing.
+FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
 
+ARG PADDLE_VERSION=3.2.0
 ARG PADDLEOCR_VERSION=3.7.0
 ARG RUNPOD_VERSION=1.7.6
 ARG PILLOW_VERSION=12.3.0
 ARG PYPDFIUM2_VERSION=5.13.0
 
-# libgl / libglib are required by opencv, which paddleocr pulls in.
-# curl fetches the model archives below.
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+ENV PIP_NO_CACHE_DIR=1
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Ubuntu 22.04 ships Python 3.10, which is what the cp310 Paddle wheel targets.
+# libgl / libglib are required by opencv, which paddleocr pulls in; curl fetches
+# the model archives below.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      libgl1 libglib2.0-0 curl \
- && rm -rf /var/lib/apt/lists/*
+      python3 python3-pip python3-distutils \
+      libgl1 libglib2.0-0 curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && ln -sf /usr/bin/python3 /usr/local/bin/python
+
+# Paddle publishes its GPU wheels on its own index, keyed by CUDA version; the
+# extra index is where everything else (numpy, protobuf, ...) comes from.
+ARG PADDLE_INDEX=https://www.paddlepaddle.org.cn/packages/stable/cu126/
+RUN pip install --no-cache-dir \
+      -i "${PADDLE_INDEX}" --extra-index-url https://pypi.org/simple \
+      "paddlepaddle-gpu==${PADDLE_VERSION}"
 
 # Pin every runtime dependency so rebuilding this image cannot silently change
 # them, then assert the resolved versions match (same guard as ocr-docker).
@@ -24,7 +48,9 @@ RUN pip install --no-cache-dir \
       "runpod==${RUNPOD_VERSION}" \
       "pillow==${PILLOW_VERSION}" \
       "pypdfium2==${PYPDFIUM2_VERSION}" \
- && python3 -c "from importlib.metadata import version; expected = {'paddleocr': '${PADDLEOCR_VERSION}', 'runpod': '${RUNPOD_VERSION}', 'pillow': '${PILLOW_VERSION}', 'pypdfium2': '${PYPDFIUM2_VERSION}'}; actual = {name: version(name) for name in expected}; assert actual == expected, actual"
+ && python3 -c "from importlib.metadata import version; expected = {'paddleocr': '${PADDLEOCR_VERSION}', 'runpod': '${RUNPOD_VERSION}', 'pillow': '${PILLOW_VERSION}', 'pypdfium2': '${PYPDFIUM2_VERSION}', 'paddlepaddle-gpu': '${PADDLE_VERSION}'}; actual = {name: version(name) for name in expected}; assert actual == expected, actual" \
+ && find /usr/local/lib/python3.10 -name '__pycache__' -type d -prune -exec rm -rf {} + \
+ && rm -rf /root/.cache
 
 # Fetch weights from Baidu BOS rather than the default source, and skip the
 # source reachability probe so a cold worker never phones home.
@@ -34,14 +60,9 @@ ENV PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
 # move if HOME differs at runtime and silently miss the baked-in weights.
 ENV PADDLE_PDX_CACHE_HOME=/root/.paddlex
 
-# Model identifiers are build args so a rebuild can switch medium <-> small
-# without editing the handler.
-ARG OCR_DET_MODEL=PP-OCRv6_medium_det
-ARG OCR_REC_MODEL=PP-OCRv6_medium_rec
-ENV OCR_DET_MODEL=${OCR_DET_MODEL}
-ENV OCR_REC_MODEL=${OCR_REC_MODEL}
-
-# Bake the weights into the image.
+# Bake in both weight sizes: 171 MB total, against a cold start measured in
+# minutes. Having both lets a warm worker switch between them through the tune
+# path instead of paying a rebuild and a cold start per comparison.
 #
 # The archives are fetched directly rather than by instantiating PaddleOCR: the
 # GPU build of paddle fails to import on a build host with no NVIDIA driver
@@ -55,10 +76,11 @@ ENV OCR_REC_MODEL=${OCR_REC_MODEL}
 # stripped. PaddleX skips downloading when that directory already exists, so the
 # names must match or every cold worker would re-download the weights.
 ARG PADDLEX_MODEL_BASE=https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0
+ARG BAKED_MODELS="PP-OCRv6_small_det PP-OCRv6_small_rec PP-OCRv6_medium_det PP-OCRv6_medium_rec"
 RUN set -eux; \
     models_dir="${PADDLE_PDX_CACHE_HOME}/official_models"; \
     mkdir -p "${models_dir}"; \
-    for model in "${OCR_DET_MODEL}" "${OCR_REC_MODEL}"; do \
+    for model in ${BAKED_MODELS}; do \
         curl -fsSL "${PADDLEX_MODEL_BASE}/${model}_infer.tar" -o /tmp/model.tar; \
         tar -xf /tmp/model.tar -C /tmp; \
         mv "/tmp/${model}_infer" "${models_dir}/${model}"; \
@@ -69,16 +91,30 @@ RUN set -eux; \
     done; \
     du -sh "${models_dir}"/*
 
-# Tunables. Defaults mirror the desktop client (linkly-ai-desktop-v3):
-# OCR_RENDER_MAX_EDGE=1600 in src-tauri/src/extractor/pdf.rs.
-ENV OCR_LIMIT_SIDE_LEN=1600
-ENV OCR_MAX_PIXELS=4000000
-ENV OCR_REC_BATCH_SIZE=2
-ENV OCR_POOL_SIZE=2
-ENV CONCURRENCY=2
+# Tunables.
+#
+# Defaults are the small weights at PaddleOCR's own detection bound (960), not
+# the desktop client's 1600: this endpoint serves bulk indexing, where the cost
+# per page is what matters and a little recall on small glyphs is an accepted
+# trade. OCR_INPUT_MAX_EDGE stays at 1600 so the page handed to detection is
+# still the desktop-sized render -- detection downsamples it internally, and
+# recognition crops come from the larger image.
+ENV OCR_DET_MODEL=PP-OCRv6_small_det
+ENV OCR_REC_MODEL=PP-OCRv6_small_rec
+ENV OCR_LIMIT_SIDE_LEN=960
+ENV OCR_LIMIT_TYPE=max
+ENV OCR_REC_BATCH_SIZE=16
+ENV OCR_POOL_SIZE=4
+ENV OCR_INPUT_MAX_EDGE=1600
+ENV OCR_INPUT_MAX_PIXELS=4000000
+ENV OCR_INPUT_MODE=ndarray
+ENV CONCURRENCY=8
 ENV PDF_MAX_EDGE=1600
 ENV PDF_MAX_PAGES=50
 ENV MAX_INPUT_BYTES=10485760
+# Lets a caller rebuild the model pool at runtime. Off unless a tuning run
+# turns it on for the duration of that run.
+ENV OCR_ALLOW_TUNE=0
 
 COPY ocr_engine.py pdf_input.py image_input.py handler.py /
 

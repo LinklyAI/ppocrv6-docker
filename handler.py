@@ -3,6 +3,15 @@
 Accepts a single image or a PDF and returns page-wise markdown plus per-line
 layout. Models are loaded at import time, before RunPod starts dispatching, so
 a warm worker answers in milliseconds.
+
+Besides the OCR request itself the handler takes two tuning shapes:
+
+* ``{"params": {...}}`` alongside a document forwards detection parameters to
+  PaddleOCR's ``predict()`` for that one request.
+* ``{"tune": {...}}`` rebuilds the model pool in place, so a sweep over pool
+  size, batch size or weights costs one cold start instead of one per point.
+  Gated by OCR_ALLOW_TUNE because it lets any caller change what the worker
+  serves; leave it off in production.
 """
 
 from __future__ import annotations
@@ -17,44 +26,50 @@ from PIL import Image
 
 import ocr_engine
 from image_input import is_pdf, resolve_payload
-from pdf_input import page_count, render_pages
+from pdf_input import render_pages
 
 CONCURRENCY = max(1, int(os.environ.get("CONCURRENCY", "2")))
 PDF_MAX_EDGE = int(os.environ.get("PDF_MAX_EDGE", "1600"))
 PDF_MAX_PAGES = int(os.environ.get("PDF_MAX_PAGES", "50"))
 MAX_INPUT_BYTES = int(os.environ.get("MAX_INPUT_BYTES", str(10 * 1024 * 1024)))
+ALLOW_TUNE = os.environ.get("OCR_ALLOW_TUNE", "0") == "1"
 WORKER_ID = os.environ.get("RUNPOD_POD_ID", socket.gethostname())
 
 print("loading PP-OCRv6 models...", flush=True)
-_LOAD_SECONDS = ocr_engine.warm_up()
-print(f"models ready in {_LOAD_SECONDS:.1f}s", flush=True)
+_BOOT_LOAD_SECONDS = ocr_engine.warm_up()
+print(f"models ready in {_BOOT_LOAD_SECONDS:.1f}s", flush=True)
 
 
 def _meta(started: float, pages: int, truncated: bool, extra: dict) -> dict:
+    cfg = ocr_engine.config()
     return {
-        "model": ocr_engine.REC_MODEL.replace("_rec", ""),
-        "det_model": ocr_engine.DET_MODEL,
-        "rec_model": ocr_engine.REC_MODEL,
+        "model": cfg["rec_model"].replace("_rec", ""),
+        "det_model": cfg["det_model"],
+        "rec_model": cfg["rec_model"],
         "device": ocr_engine.DEVICE,
         "page_count": pages,
         "pages_truncated": truncated,
         "total_ms": round((time.perf_counter() - started) * 1000, 2),
-        "model_load_seconds": round(_LOAD_SECONDS, 2),
+        "model_load_seconds": round(ocr_engine.load_seconds(), 2),
+        "boot_load_seconds": round(_BOOT_LOAD_SECONDS, 2),
         "worker_concurrency": CONCURRENCY,
-        "recognition_batch_size": ocr_engine.REC_BATCH_SIZE,
-        "pool_size": ocr_engine.POOL_SIZE,
+        "recognition_batch_size": cfg["rec_batch_size"],
+        "pool_size": cfg["pool_size"],
+        "limit_side_len": cfg["limit_side_len"],
+        "input_max_edge": cfg["input_max_edge"],
+        "input_mode": cfg["input_mode"],
         "worker_id": WORKER_ID,
         **extra,
     }
 
 
-def _handle_pdf(data: bytes, started: float) -> dict:
-    total_pages = page_count(data)
+def _handle_pdf(data: bytes, started: float, overrides: dict) -> dict:
+    total_pages, page_images = render_pages(data, PDF_MAX_EDGE, PDF_MAX_PAGES)
     pages = []
     processing_ms = 0.0
     preprocess_ms = 0.0
-    for index, image in render_pages(data, PDF_MAX_EDGE, PDF_MAX_PAGES):
-        result = ocr_engine.recognize(image)
+    for index, image in page_images:
+        result = ocr_engine.recognize(image, overrides)
         image.close()
         processing_ms += result["processing_ms"]
         preprocess_ms += result["preprocess_ms"]
@@ -64,6 +79,7 @@ def _handle_pdf(data: bytes, started: float) -> dict:
                 "markdown": result["markdown"],
                 "layout_json": result["layout_json"],
                 "text_count": result["text_count"],
+                "mean_score": result["mean_score"],
                 "processing_ms": result["processing_ms"],
             }
         )
@@ -84,14 +100,15 @@ def _handle_pdf(data: bytes, started: float) -> dict:
                 "preprocess_ms": round(preprocess_ms, 2),
                 "text_count": sum(page["text_count"] for page in pages),
                 "pdf_render_max_edge": PDF_MAX_EDGE,
+                "predict_overrides": overrides,
             },
         ),
     }
 
 
-def _handle_image(data: bytes, started: float) -> dict:
+def _handle_image(data: bytes, started: float, overrides: dict) -> dict:
     with Image.open(io.BytesIO(data)) as image:
-        result = ocr_engine.recognize(image.convert("RGB"))
+        result = ocr_engine.recognize(image.convert("RGB"), overrides)
     return {
         "markdown": result["markdown"],
         "layout_json": result["layout_json"],
@@ -101,6 +118,7 @@ def _handle_image(data: bytes, started: float) -> dict:
                 "markdown": result["markdown"],
                 "layout_json": result["layout_json"],
                 "text_count": result["text_count"],
+                "mean_score": result["mean_score"],
                 "processing_ms": result["processing_ms"],
             }
         ],
@@ -115,8 +133,24 @@ def _handle_image(data: bytes, started: float) -> dict:
                 "original_size": result["original_size"],
                 "processed_size": result["processed_size"],
                 "text_count": result["text_count"],
+                "mean_score": result["mean_score"],
+                "predict_overrides": overrides,
             },
         ),
+    }
+
+
+def _handle_tune(request: dict, started: float) -> dict:
+    if not ALLOW_TUNE:
+        return {"error": "tuning is disabled (set OCR_ALLOW_TUNE=1)"}
+    if not isinstance(request, dict):
+        return {"error": "tune must be an object"}
+    config = ocr_engine.reconfigure(request)
+    return {
+        "tuned": True,
+        "config": config,
+        "reload_seconds": round(ocr_engine.load_seconds(), 2),
+        "meta": _meta(started, 0, False, {"input_type": "tune"}),
     }
 
 
@@ -127,14 +161,19 @@ def handler(event):
         return {"error": "input must be an object"}
 
     try:
+        if "tune" in job_input:
+            return _handle_tune(job_input["tune"], started)
+
+        overrides = job_input.get("params") or {}
+        if not isinstance(overrides, dict):
+            return {"error": "params must be an object"}
+
         data = resolve_payload(job_input, MAX_INPUT_BYTES)
+        if is_pdf(data):
+            return _handle_pdf(data, started, overrides)
+        return _handle_image(data, started, overrides)
     except ValueError as exc:
         return {"error": str(exc)}
-
-    try:
-        if is_pdf(data):
-            return _handle_pdf(data, started)
-        return _handle_image(data, started)
     except Exception as exc:  # surface the real cause instead of a bare timeout
         return {"error": f"{type(exc).__name__}: {exc}"}
 
