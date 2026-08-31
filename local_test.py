@@ -33,10 +33,11 @@ def main() -> int:
     print(f"detected: {'PDF' if is_pdf(data) else 'image'}")
 
     if is_pdf(data):
-        from pdf_input import page_count, render_pages
+        from pdf_input import render_pages
 
-        print(f"pages   : {page_count(data)}")
-        for index, image in render_pages(data, args.max_edge, 50):
+        total, page_images = render_pages(data, args.max_edge, 50)
+        print(f"pages   : {total}")
+        for index, image in page_images:
             print(f"  page {index}: rendered {image.width}x{image.height}")
             image.close()
 

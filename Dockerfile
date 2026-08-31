@@ -28,9 +28,12 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 # Ubuntu 22.04 ships Python 3.10, which is what the cp310 Paddle wheel targets.
 # libgl / libglib are required by opencv, which paddleocr pulls in; curl fetches
 # the model archives below.
+# libgomp1 is Paddle's OpenMP runtime. The Paddle base image had it; a bare CUDA
+# base does not, and its absence would only show up as a cold worker failing to
+# import paddle -- which is why the next step checks the linkage at build time.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 python3-pip python3-distutils \
-      libgl1 libglib2.0-0 curl ca-certificates \
+      libgl1 libglib2.0-0 libgomp1 curl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && ln -sf /usr/bin/python3 /usr/local/bin/python
 
@@ -40,6 +43,17 @@ ARG PADDLE_INDEX=https://www.paddlepaddle.org.cn/packages/stable/cu126/
 RUN pip install --no-cache-dir \
       -i "${PADDLE_INDEX}" --extra-index-url https://pypi.org/simple \
       "paddlepaddle-gpu==${PADDLE_VERSION}"
+
+# Moving off the Paddle base image means the system libraries paddle links
+# against are now this Dockerfile's responsibility, and a missing one is invisible
+# until a cold worker tries to import paddle -- minutes of pull time to learn
+# what ldd knows here. libcuda and libnvidia come from the host driver at
+# runtime, so those two are the only names allowed to be unresolved.
+RUN set -eux; \
+    so="$(python3 -c "import importlib.util, os, glob; base = os.path.dirname(importlib.util.find_spec('paddle').origin); print(glob.glob(os.path.join(base, 'base', 'libpaddle*.so'))[0])")"; \
+    echo "checking ${so}"; \
+    missing="$(ldd "${so}" | awk '/not found/ {print $1}' | grep -Ev '^(libcuda\.so|libnvidia)' || true)"; \
+    if [ -n "${missing}" ]; then echo "unresolved shared libraries: ${missing}"; exit 1; fi
 
 # Pin every runtime dependency so rebuilding this image cannot silently change
 # them, then assert the resolved versions match (same guard as ocr-docker).

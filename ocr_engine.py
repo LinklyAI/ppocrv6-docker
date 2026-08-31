@@ -191,7 +191,10 @@ def _as_predict_input(image: Image.Image, cfg: dict):
         return handle.name, handle.name
 
     rgb = image if image.mode == "RGB" else image.convert("RGB")
-    return np.asarray(rgb)[:, :, ::-1], None
+    # ascontiguousarray, not just the reversed view: the slice leaves a negative
+    # stride, and OpenCV -- which every downstream PaddleX transform runs on --
+    # rejects those outright rather than copying for us.
+    return np.ascontiguousarray(np.asarray(rgb)[:, :, ::-1]), None
 
 
 def recognize(image: Image.Image, overrides: dict | None = None) -> dict:
