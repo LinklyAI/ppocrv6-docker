@@ -55,6 +55,11 @@ print(
 )
 
 
+def _mean(values: list) -> float | None:
+    present = [value for value in values if value is not None]
+    return round(sum(present) / len(present), 4) if present else None
+
+
 def _meta(started: float, pages: int, truncated: bool, extra: dict) -> dict:
     cfg = ocr_engine.config()
     return {
@@ -121,6 +126,7 @@ def _handle_pdf(data: bytes, started: float, overrides: dict) -> dict:
                 "processing_ms": round(processing_ms, 2),
                 "preprocess_ms": round(preprocess_ms, 2),
                 "text_count": sum(page["text_count"] for page in pages),
+                "mean_score": _mean([page["mean_score"] for page in pages]),
                 "pdf_render_max_edge": PDF_MAX_EDGE,
                 "predict_overrides": overrides,
             },
